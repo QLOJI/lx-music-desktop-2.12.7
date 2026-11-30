@@ -1,4 +1,4 @@
-import { qualityList } from '@renderer/store'
+import { getPlayQualityList, isMasterQuality, isQualitySupported, markQualityFail, markQualitySuccess } from './quality'
 import { assertApiSupport } from '@renderer/store/utils'
 import musicSdk from '@renderer/utils/musicSdk'
 import {
@@ -218,20 +218,83 @@ export const getOnlineOtherSourcePicByLocal = async(musicInfo: LX.Music.MusicInf
   })
 }
 
-export const TRY_QUALITYS_LIST = ['flac24bit', 'flac', '320k'] as const
-type TryQualityType = typeof TRY_QUALITYS_LIST[number]
-export const getPlayQuality = (highQuality: LX.Quality, musicInfo: LX.Music.MusicInfoOnline): LX.Quality => {
-  let type: LX.Quality = '128k'
-  if (TRY_QUALITYS_LIST.includes(highQuality as TryQualityType)) {
-    let list = qualityList.value[musicInfo.source]
+// 请求发出去 20 秒没回应时主进程抛的取消（见 main/modules/userApi/rendererEvent 的 request 超时）。
+// 注意跟 requestMsg.cancelRequest（'取消http请求'，LX 自己撤的请求）不是一回事。
+const isRequestTimeout = (err: any): boolean => err?.message == 'Cancel request'
 
-    let t = TRY_QUALITYS_LIST
-      .slice(TRY_QUALITYS_LIST.indexOf(highQuality as TryQualityType))
-      .find(q => musicInfo.meta._qualitys[q] && list?.includes(q))
+// 不该继续降级的错误：服务器繁忙、请求被取消、当前源根本没有取 URL 的接口
+const isAbortError = (err: any): boolean => (
+  err?.message == requestMsg.tooManyRequests ||
+  err?.message == requestMsg.cancelRequest ||
+  isRequestTimeout(err) ||
+  err?.message == 'Api is not found'
+)
 
-    if (t) type = t
+/**
+ * 按音质列表从高到低依次尝试，取不到就降级到下一档
+ */
+const getMusicUrlByQualitys = async({ musicInfo, qualitys, isRefresh }: {
+  musicInfo: LX.Music.MusicInfoOnline
+  qualitys: LX.Quality[]
+  isRefresh: boolean
+}): Promise<{
+  url: string
+  quality: LX.Quality
+  isFromCache: boolean
+}> => {
+  let lastErr: any
+  for (const itemQuality of qualitys) {
+    // 先查缓存，命中就直接用，不再往下降级
+    const cachedUrl = await getStoreMusicUrl(musicInfo, itemQuality)
+    if (cachedUrl && !isRefresh) return { url: cachedUrl, quality: itemQuality, isFromCache: true }
+    // 这个源试这个虚音质连续超时过几次，先跳过一阵子（判断放在缓存探测之后，免得缓存的 Master 取不到）。
+    // qualitys.length > 1 这个条件不能少：下载是单档请求（用户明确点了 Master），
+    // 被记忆跳掉就变成一次都不试直接报失败，那才是真·取不到
+    if (qualitys.length > 1 && !isQualitySupported(musicInfo.source, itemQuality)) continue
+
+    // 日志里能直接看到这首歌实际去要了什么音质，方便确认 Master 有没有真的去要
+    console.log('try quality: ', musicInfo.source, itemQuality, musicInfo.name)
+
+    let reqPromise
+    try {
+      reqPromise = musicSdk[musicInfo.source].getMusicUrl(toOldMusicInfo(musicInfo), itemQuality).promise
+    } catch (err: any) {
+      if (isAbortError(err)) throw err
+      console.log(err)
+      lastErr = err
+      continue
+    }
+
+    try {
+      const { url, type } = await reqPromise
+      // 音源脚本遇到不认识的 type 可能返回空 url，当成失败继续降级，免得播放器拿到空链接报个看不懂的错
+      if (!url) throw new Error(requestMsg.fail)
+      // 取到了就说明脚本认这个 type，之前记的超时账作废
+      if (isMasterQuality(itemQuality)) markQualitySuccess(musicInfo.source, itemQuality)
+      return { url, quality: type ?? itemQuality, isFromCache: false }
+    } catch (err: any) {
+      // 虚音质（master/atmos）是客户端额外加的一档，脚本不认这个 type 时可能一直不回信，
+      // 要等满 20 秒超时。这种情况记下「这个源不认虚音质」，然后继续往下降级 ——
+      // 一首歌不能因为多试了一档就整首播不出来。
+      if (isMasterQuality(itemQuality)) {
+        if (isRequestTimeout(err)) {
+          console.log('quality timeout, source does not support it: ', musicInfo.source, itemQuality)
+          markQualityFail(musicInfo.source, itemQuality)
+          lastErr = err
+          continue
+        }
+        // 脚本认得这个 type、只是这首歌没有母带版（秒回错误或空链接）：别的歌还得试，不记
+        if (isAbortError(err)) throw err
+        console.log(err)
+        lastErr = err
+        continue
+      }
+      if (isAbortError(err)) throw err
+      console.log(err)
+      lastErr = err
+    }
   }
-  return type
+  throw lastErr ?? new Error(window.i18n.t('toggle_source_failed'))
 }
 
 export const getOnlineOtherSourceMusicUrl = async({ musicInfos, quality, onToggleSource, isRefresh, retryedSource = [] }: {
@@ -249,37 +312,34 @@ export const getOnlineOtherSourceMusicUrl = async({ musicInfos, quality, onToggl
   if (!await window.lx.apiInitPromise[0]) throw new Error('source init failed')
 
   let musicInfo: LX.Music.MusicInfoOnline | null = null
-  let itemQuality: LX.Quality | null = null
+  let qualitys: LX.Quality[] | null = null
   // eslint-disable-next-line no-cond-assign
   while (musicInfo = (musicInfos.shift()!)) {
     if (retryedSource.includes(musicInfo.source)) continue
     retryedSource.push(musicInfo.source)
     if (!assertApiSupport(musicInfo.source)) continue
-    itemQuality = quality ?? getPlayQuality(appSetting['player.playQuality'], musicInfo)
-    if (!musicInfo.meta._qualitys[itemQuality]) continue
+    const info = musicInfo
+    qualitys = quality != null ? [quality] : getPlayQualityList(appSetting['player.playQuality'], info)
+    // 这个源至少要能取到阶梯里的某一档，否则换下一个源。
+    // master / atmos 是虚音质，meta._qualitys 里永远没有它们，但一样得放行 ——
+    // 不然下载点了 Master 又取不到的时候，切源会把所有候选源跳光，直接报切换音源失败
+    if (!qualitys.some(q => isMasterQuality(q) || info.meta._qualitys[q] != null)) continue
 
-    console.log('try toggle to: ', musicInfo.source, musicInfo.name, musicInfo.singer, musicInfo.interval)
-    onToggleSource(musicInfo)
+    console.log('try toggle to: ', info.source, info.name, info.singer, info.interval)
+    onToggleSource(info)
     break
   }
-  if (!musicInfo || !itemQuality) throw new Error(window.i18n.t('toggle_source_failed'))
+  if (!musicInfo || !qualitys) throw new Error(window.i18n.t('toggle_source_failed'))
 
-  const cachedUrl = await getStoreMusicUrl(musicInfo, itemQuality)
-  if (cachedUrl && !isRefresh) return { url: cachedUrl, musicInfo, quality: itemQuality, isFromCache: true }
-
-  let reqPromise
-  try {
-    reqPromise = musicSdk[musicInfo.source].getMusicUrl(toOldMusicInfo(musicInfo), itemQuality).promise
-  } catch (err: any) {
-    reqPromise = Promise.reject(err)
-  }
-  // retryedSource.includes(musicInfo.source)
+  // 异步回调里用常量，避免 TS 丢掉 while 里的类型收窄
+  const targetMusicInfo = musicInfo
+  const targetQualitys = qualitys
   // eslint-disable-next-line @typescript-eslint/promise-function-async
-  return reqPromise.then(({ url, type }: { url: string, type: LX.Quality }) => {
-    return { musicInfo, url, quality: type, isFromCache: false }
+  return getMusicUrlByQualitys({ musicInfo: targetMusicInfo, qualitys: targetQualitys, isRefresh }).then(({ url, quality: type, isFromCache }) => {
+    return { musicInfo: targetMusicInfo, url, quality: type, isFromCache }
     // eslint-disable-next-line @typescript-eslint/promise-function-async
   }).catch((err: any) => {
-    if (err.message == requestMsg.tooManyRequests) throw err
+    if (err?.message == requestMsg.tooManyRequests || err?.message == requestMsg.cancelRequest) throw err
     console.log(err)
     return getOnlineOtherSourceMusicUrl({ musicInfos, quality, onToggleSource, isRefresh, retryedSource })
   })
@@ -302,19 +362,15 @@ export const handleGetOnlineMusicUrl = async({ musicInfo, quality, onToggleSourc
 }> => {
   if (!await window.lx.apiInitPromise[0]) throw new Error('source init failed')
   // console.log(musicInfo.source)
-  const targetQuality = quality ?? getPlayQuality(appSetting['player.playQuality'], musicInfo)
+  // 指定音质时只试一次（下载走这里），否则按设置的音质逐档降级
+  const qualitys = quality != null ? [quality] : getPlayQualityList(appSetting['player.playQuality'], musicInfo)
 
-  let reqPromise
-  try {
-    reqPromise = musicSdk[musicInfo.source].getMusicUrl(toOldMusicInfo(musicInfo), targetQuality).promise
-  } catch (err: any) {
-    reqPromise = Promise.reject(err)
-  }
-  return reqPromise.then(({ url, type }: { url: string, type: LX.Quality }) => {
-    return { musicInfo, url, quality: type, isFromCache: false }
+  // eslint-disable-next-line @typescript-eslint/promise-function-async
+  return getMusicUrlByQualitys({ musicInfo, qualitys, isRefresh }).then(({ url, quality: type, isFromCache }) => {
+    return { musicInfo, url, quality: type, isFromCache }
   }).catch(async(err: any) => {
     console.log(err)
-    if (!allowToggleSource || err.message == requestMsg.tooManyRequests) throw err
+    if (!allowToggleSource || err?.message == requestMsg.tooManyRequests || err?.message == requestMsg.cancelRequest) throw err
     onToggleSource()
     // eslint-disable-next-line @typescript-eslint/promise-function-async
     return getOtherSource(musicInfo).then(otherSource => {
