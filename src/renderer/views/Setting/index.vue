@@ -111,7 +111,7 @@ export default {
         { id: 'SettingOdc', title: t('setting__odc') },
         { id: 'SettingBackup', title: t('setting__backup') },
         { id: 'SettingOther', title: t('setting__other') },
-        { id: 'SettingUpdate', title: t('setting__update') },
+        // 更新检测功能已关闭：隐藏「软件更新」设置入口
         { id: 'SettingAbout', title: t('setting__about') },
       ]
     })
