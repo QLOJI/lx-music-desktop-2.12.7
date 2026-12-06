@@ -1,4 +1,4 @@
-import { checkUpdate, getEnvParams, getViewPrevState, sendInited } from '@renderer/utils/ipc'
+import { getEnvParams, getViewPrevState, sendInited } from '@renderer/utils/ipc'
 
 import { proxy, isFullscreen, themeId } from '@renderer/store'
 import { appSetting } from '@renderer/store/setting'
@@ -6,7 +6,6 @@ import { appSetting } from '@renderer/store/setting'
 import useSync from './useSync'
 import useOpenAPI from './useOpenAPI'
 import useStatusbarLyric from './useStatusbarLyric'
-import useUpdate from './useUpdate'
 import useDataInit from './useDataInit'
 import useHandleEnvParams from './useHandleEnvParams'
 import useEventListener from './useEventListener'
@@ -36,7 +35,7 @@ export default () => {
   const initDeeplink = useDeeplink()
   // const handleListAutoUpdate = useListAutoUpdate()
 
-  useUpdate()
+  // 更新检测功能已关闭：不再初始化更新事件监听/超时/版本弹窗
   useSettingSync()
 
   void getEnvParams().then(envParams => {
@@ -71,7 +70,7 @@ export default () => {
       sendInited()
 
       handleListAutoUpdate()
-      if (window.lx.isProd && appSetting['common.isAgreePact']) checkUpdate()
+      // 更新检测功能已关闭：启动时不再检查更新
     })
   })
 }
