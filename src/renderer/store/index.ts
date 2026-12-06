@@ -128,7 +128,8 @@ export const versionInfo = window.lxData.versionInfo = reactive<{
   reCheck: false,
   isUnknown: false,
   isLatest: false,
-  status: 'checking',
+  // 更新检测功能已关闭，初始状态直接置为 idle，不再显示「检查更新中」
+  status: 'idle',
   downloadProgress: null,
 })
 export const userApi = reactive<{
