@@ -1,5 +1,5 @@
 import { autoUpdater } from 'electron-updater'
-import { log, isWin } from '@common/utils'
+import { log } from '@common/utils'
 import { mainOn } from '@common/mainIpc'
 import { isExistWindow, sendEvent } from './index'
 import { WIN_MAIN_RENDERER_EVENT_NAME } from '@common/ipcNames'
@@ -124,24 +124,7 @@ export default () => {
 }
 
 const checkUpdate = () => {
-  // if (!isFirstCheckedUpdate) {
-  //   if (waitEvent.length) {
-  //     waitEvent.forEach((event, index) => {
-  //       setTimeout(() => { // 延迟发送事件，过早发送可能渲染进程还没启动完成
-  //         sendEvent(event.type, event.info)
-  //       }, 2000 * (index + 1))
-  //     })
-  //     waitEvent = []
-  //   }
-  //   return
-  // }
-  // isFirstCheckedUpdate = false
-
-  // 由于集合安装包中不包含win arm版，这将会导致arm版更新失败
-  if (isWin && process.arch.includes('arm')) {
-    handleSendEvent({ type: WIN_MAIN_RENDERER_EVENT_NAME.update_error, info: 'failed' })
-  } else {
-    autoUpdater.autoDownload = global.lx.appSetting['common.tryAutoUpdate']
-    void autoUpdater.checkForUpdates()
-  }
+  // 更新检测功能已关闭：不再调用 autoUpdater.checkForUpdates()，
+  // 因此不会发起任何拉取 latest.yml 的更新请求，也不会触发任何更新事件。
+  log.info('Auto update checking is disabled.')
 }
